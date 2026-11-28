@@ -1,0 +1,38 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Node / Frontend build dependencies (keep dist or rebuild via RUN ESP32)
+frontend/node_modules/
+frontend/.vite/
+
+# Firmware build artifacts
+firmware/**/.pio/
+firmware/**/.vscode/
+
+# Large Offline Packages & Pretrained Binary Models
+offline_packages/
+models/
+
+# Sensitive Runtime Data, Keys & Personal Biometric Databases
+config/.biometric_key
+data/voice_door.db
+data/voice_door.db-*
+data/voice_door.db.*
+data/users/
+data/logs/
+data/enrollment_sessions/
+*.log
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
