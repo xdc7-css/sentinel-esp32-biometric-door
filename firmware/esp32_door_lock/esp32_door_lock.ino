@@ -35,6 +35,7 @@
  */
 
 #include <Arduino.h>
+#include <driver/gpio.h>
 
 // --- Hardware Pin Definitions ---
 const uint8_t RELAY_PIN = 26;       // GPIO26 controls relay module IN
@@ -60,6 +61,11 @@ const unsigned long DEFAULT_AUTO_RELOCK_MS = 3000;
 const unsigned long MIN_AUTO_RELOCK_MS     = 1000;
 const unsigned long MAX_AUTO_RELOCK_MS     = 10000; // Hard clamp for coil safety
 
+// --- Relay Test Mode Configurations (Independent from Door Lock / Voice Auth) ---
+const unsigned long RELAY_TEST_DURATION_MS = 1000;
+bool relayTestActive = false;
+unsigned long relayTestTimestamp = 0;
+
 // --- Lock State Enum ---
 enum LockState {
     LOCK_SECURED,   // Relay de-energized, lock engaged
@@ -80,14 +86,19 @@ size_t rxIndex = 0;
 void processSerialCommand(const char* cmd);
 void unlockDoor();
 void lockDoor();
+void relayTestOn();
+void relayTestOff(const char* receivedCmd, const char* confirmMsg, const char* ackResp);
 void checkAutoRelockTimer();
+void checkRelayTestTimer();
+void printGpioTelemetry(const char* receivedCmd, const char* confirmation, int expectedPinState, bool expectedRelayOn);
 void sendResponse(const char* resp);
 
 void setup() {
     // 1. Immediately establish safe relay state BEFORE setting pin mode
-    // This prevents relay "clicking" during boot/reset
+    // Enabling GPIO_MODE_INPUT_OUTPUT lets gpio_get_level() read back actual pad voltage
     digitalWrite(RELAY_PIN, RELAY_OFF);
     pinMode(RELAY_PIN, OUTPUT);
+    gpio_set_direction((gpio_num_t)RELAY_PIN, GPIO_MODE_INPUT_OUTPUT);
     digitalWrite(RELAY_PIN, RELAY_OFF);
 
     // 2. Setup onboard LED
@@ -102,9 +113,12 @@ void setup() {
 
     // 4. Confirm safe initial state
     currentLockState = LOCK_SECURED;
+    relayTestActive = false;
+    relayTestTimestamp = 0;
 
     // 5. Signal ready status to Python host application
     Serial.println(F("READY"));
+    printGpioTelemetry("BOOT", "GPIO26_SAFE_INIT_OFF", RELAY_OFF, false);
     Serial.flush();
 }
 
@@ -135,6 +149,9 @@ void loop() {
 
     // 2. Non-blocking Solenoid Auto-Relock Timer
     checkAutoRelockTimer();
+
+    // 3. Non-blocking Independent Relay Test Timer (1000ms auto-off)
+    checkRelayTestTimer();
 }
 
 /**
@@ -171,6 +188,19 @@ void processSerialCommand(const char* rawCmd) {
     // --- Command: PING ---
     else if (strcmp(cmd, "PING") == 0) {
         sendResponse("PONG");
+    }
+    // --- Command: Independent Relay Test Mode ---
+    else if (strcmp(cmd, "RELAY_TEST_ON") == 0) {
+        relayTestOn();
+    }
+    else if (strcmp(cmd, "RELAY_TEST_OFF") == 0) {
+        relayTestOff("RELAY_TEST_OFF", "GPIO26_DRIVEN_OFF_IMMEDIATE", "ACK:RELAY_TEST_OFF");
+    }
+    else if (strcmp(cmd, "RELAY_STATUS") == 0) {
+        int currentLevel = gpio_get_level((gpio_num_t)RELAY_PIN);
+        bool isOn = (currentLevel == RELAY_ON);
+        printGpioTelemetry("RELAY_STATUS", "GPIO26_DIAGNOSTIC_OK", currentLevel, isOn);
+        sendResponse("ACK:RELAY_STATUS");
     }
     // --- Command: SET_TIMEOUT:<ms> ---
     else if (strncmp(cmd, "SET_TIMEOUT:", 12) == 0) {
@@ -212,6 +242,7 @@ void unlockDoor() {
     digitalWrite(STATUS_LED_PIN, HIGH);
     currentLockState = LOCK_UNSECURED;
     unlockedTimestamp = millis(); // Reset countdown timer
+    printGpioTelemetry("UNLOCK", "GPIO26_DRIVEN_UNLOCK", RELAY_ON, true);
 }
 
 /**
@@ -222,6 +253,79 @@ void lockDoor() {
     digitalWrite(STATUS_LED_PIN, LOW);
     currentLockState = LOCK_SECURED;
     unlockedTimestamp = 0;
+    printGpioTelemetry("LOCK", "GPIO26_DRIVEN_LOCK", RELAY_OFF, false);
+}
+
+/**
+ * Independent Relay Test ON: drives GPIO26 active for 1000ms without altering lock policy.
+ */
+void relayTestOn() {
+    relayTestActive = true;
+    relayTestTimestamp = millis();
+    digitalWrite(RELAY_PIN, RELAY_ON);
+    digitalWrite(STATUS_LED_PIN, HIGH);
+    printGpioTelemetry("RELAY_TEST_ON", "GPIO26_DRIVEN_ON_1000MS", RELAY_ON, true);
+    sendResponse("ACK:RELAY_TEST_ON");
+}
+
+/**
+ * Independent Relay Test OFF: immediately returns GPIO26 to inactive state.
+ */
+void relayTestOff(const char* receivedCmd, const char* confirmMsg, const char* ackResp) {
+    relayTestActive = false;
+    relayTestTimestamp = 0;
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+    if (currentLockState == LOCK_SECURED) {
+        digitalWrite(STATUS_LED_PIN, LOW);
+    }
+    printGpioTelemetry(receivedCmd, confirmMsg, RELAY_OFF, false);
+    if (ackResp != nullptr && strlen(ackResp) > 0) {
+        sendResponse(ackResp);
+    }
+}
+
+/**
+ * Non-blocking 1000ms timer for independent Relay Test Mode.
+ */
+void checkRelayTestTimer() {
+    if (relayTestActive) {
+        unsigned long now = millis();
+        if (now - relayTestTimestamp >= RELAY_TEST_DURATION_MS) {
+            relayTestOff("RELAY_TEST_TIMER", "GPIO26_AUTO_OFF_AFTER_1000MS", "EVENT:RELAY_TEST_AUTO_OFF");
+        }
+    }
+}
+
+/**
+ * Prints electrical GPIO26 state & digital readback telemetry over UART.
+ * Note: Readback confirms ESP32 pad voltage, not mechanical relay contact movement.
+ */
+void printGpioTelemetry(const char* receivedCmd, const char* confirmation, int expectedPinState, bool expectedRelayOn) {
+    delayMicroseconds(50);
+    int actualReadback = gpio_get_level((gpio_num_t)RELAY_PIN);
+    bool matches = (actualReadback == expectedPinState);
+
+    Serial.print(F("TELEMETRY:CMD="));
+    Serial.print(receivedCmd);
+    Serial.print(F(",PIN=GPIO"));
+    Serial.print(RELAY_PIN);
+    Serial.print(F(",POLARITY="));
+    Serial.print(RELAY_ACTIVE_LOW ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+    Serial.print(F(",TARGET_LEVEL="));
+    Serial.print(expectedPinState == HIGH ? F("HIGH_3.3V") : F("LOW_0V"));
+    Serial.print(F(",READBACK="));
+    Serial.print(actualReadback == HIGH ? F("HIGH_3.3V") : F("LOW_0V"));
+    Serial.print(F(",READBACK_MATCH="));
+    Serial.print(matches ? F("TRUE") : F("FALSE"));
+    Serial.print(F(",RELAY_STATE="));
+    Serial.print(expectedRelayOn ? F("ON") : F("OFF"));
+    Serial.print(F(",LOCK_STATE="));
+    Serial.print(currentLockState == LOCK_UNSECURED ? F("UNLOCKED") : F("LOCKED"));
+    Serial.print(F(",TEST_MODE="));
+    Serial.print(relayTestActive ? F("ACTIVE") : F("IDLE"));
+    Serial.print(F(",CONFIRM="));
+    Serial.println(confirmation);
+    Serial.flush();
 }
 
 /**

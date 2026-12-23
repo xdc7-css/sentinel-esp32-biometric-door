@@ -8,12 +8,12 @@ def get_door_service():
     return app_state.door_service
 
 @router.get("/status", response_model=HardwareStatusResponse)
-async def get_hardware_status(door_service = Depends(get_door_service)):
+def get_hardware_status(sync: bool = False, door_service = Depends(get_door_service)):
     """Returns real-time Arduino/ESP32 connection status, door state, and lockout metrics."""
-    return door_service.get_hardware_status(sync_with_hardware=True)
+    return door_service.get_hardware_status(sync_with_hardware=sync)
 
 @router.post("/command")
-async def execute_hardware_command(
+def execute_hardware_command(
     body: HardwareCommandRequest,
     door_service = Depends(get_door_service)
 ):
@@ -46,14 +46,18 @@ async def execute_hardware_command(
     return {"success": ok, "message": msg, "door_state": door_service.current_state}
 
 @router.post("/connect")
-async def connect_serial(port: str = "AUTO", door_service = Depends(get_door_service)):
-    """Initiates serial connection to Arduino on specified or auto-discovered COM port."""
-    door_service.arduino.serial.port = port
-    door_service.arduino.serial.connect()
-    return {"success": True, "message": f"Connection initiated on port {port}."}
+def connect_serial(port: str = "AUTO", door_service = Depends(get_door_service)):
+    """Initiates serial connection to Arduino/ESP32 on specified or auto-discovered COM port."""
+    ok = door_service.arduino.serial.connect(port)
+    return {
+        "success": ok,
+        "port": door_service.arduino.serial.port,
+        "is_mock": door_service.arduino.serial.is_mock,
+        "message": f"Connected to {door_service.arduino.serial.port}." if ok else f"Failed to connect to {port}."
+    }
 
 @router.post("/disconnect")
-async def disconnect_serial(door_service = Depends(get_door_service)):
+def disconnect_serial(door_service = Depends(get_door_service)):
     """Disconnects from the active serial COM port."""
     door_service.arduino.serial.disconnect()
     return {"success": True, "message": "Serial connection closed."}

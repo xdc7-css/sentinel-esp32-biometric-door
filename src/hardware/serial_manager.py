@@ -38,6 +38,9 @@ class SerialManager:
         allow_mock_fallback: bool = True
     ):
         self.port = port
+        self._configured_port = port
+        self._last_physical_port: Optional[str] = None
+        self._explicit_mock = (port == "MOCK")
         self.baud_rate = baud_rate
         self.timeout = timeout
         self.auto_reconnect = auto_reconnect
@@ -48,9 +51,11 @@ class SerialManager:
         self._is_mock = False
         self._connected = False
         self._running = False
+        self._stop_reconnect = threading.Event()
         self._read_thread: Optional[threading.Thread] = None
         self._reconnect_thread: Optional[threading.Thread] = None
         self._write_lock = threading.Lock()
+        self._connect_lock = threading.Lock()
 
         # Callbacks
         self.on_connected: Optional[Callable[[str, bool], None]] = None
@@ -94,67 +99,99 @@ class SerialManager:
     def is_mock(self) -> bool:
         return self._is_mock
 
-    def connect(self, target_port: Optional[str] = None) -> bool:
+    def connect(self, target_port: Optional[str] = None, allow_fallback: Optional[bool] = None) -> bool:
         """Connects to the specified or auto-detected COM port, or fallback mock."""
-        if self.is_connected:
-            self.disconnect()
+        with self._connect_lock:
+            self._stop_reconnect.clear()
+            if self.is_connected:
+                self._close_serial("Reconnecting")
 
-        port_to_use = target_port or self.port
+            if target_port is not None:
+                if target_port == "MOCK":
+                    self._configured_port = "MOCK"
+                    self._explicit_mock = True
+                elif target_port != "COM_MOCK (Simulated)":
+                    self._configured_port = target_port
+                    self._explicit_mock = False
 
-        if port_to_use == "MOCK":
-            return self._connect_mock()
+            fallback_allowed = self.allow_mock_fallback if allow_fallback is None else allow_fallback
+            port_to_use = target_port if target_port not in (None, "COM_MOCK (Simulated)") else self._configured_port
+            if port_to_use == "COM_MOCK (Simulated)":
+                port_to_use = "AUTO"
 
-        if port_to_use == "AUTO":
-            detected = self.find_arduino_port()
-            if detected:
-                port_to_use = detected
-            else:
-                available = self.list_available_ports()
-                if available:
-                    port_to_use = available[0][0]
-                elif self.allow_mock_fallback:
-                    logger.info("No physical COM port found. Falling back to Mock Arduino.")
-                    return self._connect_mock()
-                else:
-                    msg = "No Arduino UNO COM port detected and mock fallback is disabled."
-                    logger.warning(msg)
-                    if self.on_error:
-                        self.on_error(msg)
-                    return False
-
-        # Attempt physical serial connection
-        try:
-            logger.info(f"Opening physical serial port {port_to_use} at {self.baud_rate} baud...")
-            self._serial = serial.Serial(
-                port=port_to_use,
-                baudrate=self.baud_rate,
-                timeout=self.timeout,
-                write_timeout=self.timeout
-            )
-            # Give Arduino UNO ~1.8 seconds to reset on DTR assertion
-            time.sleep(1.8)
-            self._serial.reset_input_buffer()
-            self._serial.reset_output_buffer()
-
-            self._is_mock = False
-            self._connected = True
-            self.port = port_to_use
-            self._start_reader()
-
-            if self.on_connected:
-                self.on_connected(self.port, False)
-            return True
-
-        except Exception as e:
-            err_msg = f"Failed to connect to {port_to_use}: {e}"
-            logger.error(err_msg)
-            if self.allow_mock_fallback:
-                logger.info("Engaging Mock Arduino fallback...")
+            if port_to_use == "MOCK":
                 return self._connect_mock()
 
-            if self.on_error:
-                self.on_error(err_msg)
-            return False
+            if port_to_use == "AUTO":
+                detected = self.find_arduino_port()
+                if detected:
+                    port_to_use = detected
+                else:
+                    available = self.list_available_ports()
+                    available_names = [p[0] for p in available]
+                    non_bt_ports = [
+                        p[0] for p in available
+                        if "bluetooth" not in (p[1] or "").lower() and "modem" not in (p[1] or "").lower()
+                    ]
+                    if self._last_physical_port and self._last_physical_port in available_names:
+                        port_to_use = self._last_physical_port
+                    elif non_bt_ports and not self._last_physical_port and fallback_allowed:
+                        port_to_use = non_bt_ports[0]
+                    elif fallback_allowed:
+                        logger.info("No physical COM port found. Falling back to Mock Arduino.")
+                        return self._connect_mock()
+                    else:
+                        msg = "No Arduino UNO COM port detected and mock fallback is disabled."
+                        logger.warning(msg)
+                        if self.on_error:
+                            self.on_error(msg)
+                        return False
+
+            # Attempt physical serial connection
+            ser = None
+            try:
+                logger.info(f"Opening physical serial port {port_to_use} at {self.baud_rate} baud...")
+                ser = serial.Serial()
+                ser.port = port_to_use
+                ser.baudrate = self.baud_rate
+                ser.timeout = self.timeout
+                ser.write_timeout = self.timeout
+                # Prevent ESP32 CP210x auto-reset / download-mode lockups on Windows open
+                ser.dtr = False
+                ser.rts = False
+                ser.open()
+                time.sleep(0.5)
+                ser.reset_input_buffer()
+                ser.reset_output_buffer()
+
+                self._serial = ser
+                self._is_mock = False
+                self._explicit_mock = False
+                self._connected = True
+                self.port = port_to_use
+                self._last_physical_port = port_to_use
+                self._start_reader()
+
+                if self.on_connected:
+                    self.on_connected(self.port, False)
+                return True
+
+            except Exception as e:
+                if ser:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                self._serial = None
+                err_msg = f"Failed to connect to {port_to_use}: {e}"
+                logger.error(err_msg)
+                if fallback_allowed:
+                    logger.info("Engaging Mock Arduino fallback...")
+                    return self._connect_mock()
+
+                if self.on_error:
+                    self.on_error(err_msg)
+                return False
 
     def _connect_mock(self) -> bool:
         try:
@@ -174,7 +211,7 @@ class SerialManager:
                 self.on_error(err_msg)
             return False
 
-    def disconnect(self, reason: str = "User requested disconnect"):
+    def _close_serial(self, reason: str):
         self._connected = False
         self._running = False
 
@@ -188,6 +225,10 @@ class SerialManager:
         if self.on_disconnected:
             self.on_disconnected(reason)
 
+    def disconnect(self, reason: str = "User requested disconnect"):
+        self._stop_reconnect.set()
+        self._close_serial(reason)
+
     def write_line(self, line: str) -> bool:
         """Sends a newline-terminated string to Arduino."""
         if not self.is_connected:
@@ -196,9 +237,13 @@ class SerialManager:
 
         formatted = (line.strip() + "\n").encode("utf-8")
         with self._write_lock:
+            ser = self._serial
+            if not self._connected or not ser or not ser.is_open:
+                logger.warning(f"Cannot send '{line}': Serial handle closed.")
+                return False
             try:
-                self._serial.write(formatted)
-                self._serial.flush()
+                ser.write(formatted)
+                ser.flush()
                 return True
             except Exception as e:
                 logger.error(f"Write failure: {e}")
@@ -212,9 +257,12 @@ class SerialManager:
 
     def _reader_loop(self):
         """Continuously reads incoming lines from Arduino."""
-        while self._running and self._serial and self._serial.is_open:
+        while self._running:
+            ser = self._serial
+            if not ser or not ser.is_open:
+                break
             try:
-                line_bytes = self._serial.readline()
+                line_bytes = ser.readline()
                 if line_bytes:
                     line_str = line_bytes.decode("utf-8", errors="replace").strip()
                     if line_str:
@@ -229,9 +277,10 @@ class SerialManager:
     def _handle_disconnect(self, reason: str):
         if not self._connected:
             return
-        self.disconnect(reason)
+        was_mock = self._is_mock
+        self._close_serial(reason)
 
-        if self.auto_reconnect and not self._is_mock:
+        if self.auto_reconnect and not was_mock and not self._stop_reconnect.is_set():
             self._start_auto_reconnect()
 
     def _start_auto_reconnect(self):
@@ -241,11 +290,20 @@ class SerialManager:
         self._reconnect_thread.start()
 
     def _auto_reconnect_loop(self):
-        logger.info("Entering auto-reconnect loop...")
-        while not self.is_connected:
-            time.sleep(self.reconnect_interval)
-            logger.info("Attempting auto-reconnection...")
-            success = self.connect(self.port if self.port != "AUTO" else None)
+        logger.info("Entering physical auto-reconnect loop...")
+        while not self.is_connected and not self._stop_reconnect.is_set():
+            if self._stop_reconnect.wait(self.reconnect_interval):
+                break
+            if self.is_connected:
+                break
+            target = (
+                self._configured_port
+                if self._configured_port not in ("AUTO", "MOCK", "COM_MOCK (Simulated)")
+                else None
+            )
+            logger.info(f"Attempting physical auto-reconnection (target={target or self._configured_port})...")
+            # Never silently fall back to Mock during physical reconnect; keep waiting for hardware.
+            success = self.connect(target, allow_fallback=False)
             if success:
-                logger.info("Auto-reconnection successful.")
+                logger.info(f"Physical auto-reconnection successful on {self.port}.")
                 break

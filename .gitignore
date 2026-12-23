@@ -30,7 +30,8 @@ data/logs/
 data/enrollment_sessions/
 *.log
 
-# OS / IDE metadata
+# OS / IDE metadata & local backups
+backups/
 .DS_Store
 Thumbs.db
 desktop.ini

@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import patch
 from src.hardware.mock_arduino import MockArduinoSerial
 from src.hardware.serial_manager import SerialManager
 
@@ -53,6 +54,33 @@ class TestSerialProtocol(unittest.TestCase):
         self.assertEqual(self.mock_serial.locked_angle, 15)
         self.assertEqual(self.mock_serial.unlocked_angle, 95)
         self.assertEqual(self.mock_serial.auto_lock_ms, 4000)
+
+    def test_mock_fallback_preserves_configured_port(self):
+        mgr = SerialManager(port="AUTO", auto_reconnect=False, allow_mock_fallback=True)
+        with patch.object(SerialManager, "find_arduino_port", return_value=None), \
+             patch.object(SerialManager, "list_available_ports", return_value=[]):
+            ok = mgr.connect()
+        self.assertTrue(ok)
+        self.assertTrue(mgr.is_mock)
+        self.assertEqual(mgr.port, "COM_MOCK (Simulated)")
+        self.assertEqual(mgr._configured_port, "AUTO")
+        mgr.disconnect()
+
+    def test_physical_reconnect_does_not_fallback_to_mock(self):
+        mgr = SerialManager(port="COM11", auto_reconnect=True, reconnect_interval=0.05, allow_mock_fallback=True)
+        mgr._connected = True
+        mgr._is_mock = False
+        mgr._configured_port = "COM11"
+        mgr._last_physical_port = "COM11"
+
+        with patch("src.hardware.serial_manager.serial.Serial", side_effect=FileNotFoundError("COM11 missing")):
+            mgr._handle_disconnect("Write error: Write timeout")
+            time.sleep(0.15)
+            mgr.disconnect()
+
+        self.assertFalse(mgr.is_mock)
+        self.assertFalse(mgr.is_connected)
+        self.assertEqual(mgr._configured_port, "COM11")
 
 if __name__ == "__main__":
     unittest.main()
